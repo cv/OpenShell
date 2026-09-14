@@ -128,7 +128,7 @@ impl Drop for WatchSandboxStream {
 /// `NOT_FOUND` for both missing and unauthorized sandboxes so that callers
 /// cannot distinguish the two cases (CWE-203).
 pub(super) async fn fetch_and_authorize_sandbox(
-    state: &Arc<ServerState>,
+    state: &ServerState,
     principal: &crate::auth::principal::Principal,
     sandbox_id: &str,
 ) -> Result<Sandbox, Status> {
@@ -1858,19 +1858,12 @@ pub(super) async fn handle_exec_sandbox(
     use openshell_core::ObjectId;
 
     let principal = super::extract_principal(&request)?;
+    let completion = request
+        .extensions()
+        .get::<super::mutation_replay::Completion>()
+        .cloned();
     let req = request.into_inner();
-    if req.sandbox_id.is_empty() {
-        return Err(Status::invalid_argument("sandbox_id is required"));
-    }
-    if req.command.is_empty() {
-        return Err(Status::invalid_argument("command is required"));
-    }
-    if req.environment.keys().any(|key| !is_valid_env_key(key)) {
-        return Err(Status::invalid_argument(
-            "environment keys must match ^[A-Za-z_][A-Za-z0-9_]*$",
-        ));
-    }
-    validate_exec_request_fields(&req)?;
+    validate_exec_start(&req)?;
 
     let sandbox = fetch_and_authorize_sandbox(state, &principal, &req.sandbox_id).await?;
 
@@ -1919,6 +1912,7 @@ pub(super) async fn handle_exec_sandbox(
             no_login_shell,
             cols,
             rows,
+            completion,
         )
         .await
         {
@@ -2267,6 +2261,29 @@ async fn bridge_forward_tcp_stream(
 // Interactive exec handler (bidirectional stdin streaming)
 // ---------------------------------------------------------------------------
 
+pub(super) fn validate_exec_start(req: &ExecSandboxRequest) -> Result<(), Status> {
+    use openshell_core::rpc_error;
+    if req.sandbox_id.is_empty() {
+        return Err(rpc_error::invalid_argument(
+            "sandbox_id",
+            "sandbox_id is required",
+        ));
+    }
+    if req.command.is_empty() {
+        return Err(rpc_error::invalid_argument(
+            "command",
+            "command is required",
+        ));
+    }
+    if req.environment.keys().any(|key| !is_valid_env_key(key)) {
+        return Err(rpc_error::invalid_argument(
+            "environment",
+            "environment keys must match ^[A-Za-z_][A-Za-z0-9_]*$",
+        ));
+    }
+    validate_exec_request_fields(req)
+}
+
 fn validate_interactive_exec_start(
     msg: Option<ExecSandboxInput>,
 ) -> Result<ExecSandboxRequest, Status> {
@@ -2281,18 +2298,7 @@ fn validate_interactive_exec_start(
         ));
     };
 
-    if req.sandbox_id.is_empty() {
-        return Err(Status::invalid_argument("sandbox_id is required"));
-    }
-    if req.command.is_empty() {
-        return Err(Status::invalid_argument("command is required"));
-    }
-    if req.environment.keys().any(|key| !is_valid_env_key(key)) {
-        return Err(Status::invalid_argument(
-            "environment keys must match ^[A-Za-z_][A-Za-z0-9_]*$",
-        ));
-    }
-    validate_exec_request_fields(&req)?;
+    validate_exec_start(&req)?;
 
     Ok(req)
 }
@@ -2301,10 +2307,7 @@ pub(super) async fn handle_exec_sandbox_interactive(
     state: &Arc<ServerState>,
     request: Request<tonic::Streaming<ExecSandboxInput>>,
 ) -> Result<Response<ReceiverStream<Result<ExecSandboxEvent, Status>>>, Status> {
-    use openshell_core::ObjectId;
-
-    let principal = super::extract_principal(&request)?;
-    let mut input_stream = request.into_inner();
+    let (metadata, extensions, mut input_stream) = request.into_parts();
 
     let first_msg = input_stream
         .message()
@@ -2312,6 +2315,46 @@ pub(super) async fn handle_exec_sandbox_interactive(
         .map_err(|e| Status::internal(format!("failed to read first message: {e}")))?;
 
     let req = validate_interactive_exec_start(first_msg)?;
+
+    let mut request = Request::from_parts(
+        metadata,
+        extensions,
+        ExecSandboxInput {
+            payload: Some(openshell_core::proto::exec_sandbox_input::Payload::Start(
+                req,
+            )),
+        },
+    );
+    request
+        .extensions_mut()
+        .insert(super::mutation_replay::streaming::InteractiveInput(
+            Arc::new(tokio::sync::Mutex::new(Some(input_stream))),
+        ));
+    super::mutation_replay::run(state, request).await
+}
+
+pub(super) async fn handle_exec_sandbox_interactive_start(
+    state: &Arc<ServerState>,
+    request: Request<ExecSandboxInput>,
+) -> Result<Response<ReceiverStream<Result<ExecSandboxEvent, Status>>>, Status> {
+    let principal = super::extract_principal(&request)?;
+    let completion = request
+        .extensions()
+        .get::<super::mutation_replay::Completion>()
+        .cloned();
+    let input = request
+        .extensions()
+        .get::<super::mutation_replay::streaming::InteractiveInput>()
+        .ok_or_else(|| Status::internal("interactive input handoff missing"))?
+        .clone();
+    let input_stream = input
+        .0
+        .lock()
+        .await
+        .take()
+        .ok_or_else(|| Status::internal("interactive input already claimed"))?;
+    let req = super::mutation_replay::streaming::start(request.get_ref())?;
+    validate_exec_start(req)?;
 
     let sandbox = fetch_and_authorize_sandbox(state, &principal, &req.sandbox_id).await?;
 
@@ -2325,7 +2368,7 @@ pub(super) async fn handle_exec_sandbox_interactive(
         .await
         .map_err(|e| Status::unavailable(format!("supervisor relay failed: {e}")))?;
 
-    let command_str = build_remote_exec_command(&req)
+    let command_str = build_remote_exec_command(req)
         .map_err(|e| Status::invalid_argument(format!("command construction failed: {e}")))?;
     let request_tty = req.tty;
     let no_login_shell = req.no_login_shell;
@@ -2360,6 +2403,7 @@ pub(super) async fn handle_exec_sandbox_interactive(
             timeout_seconds,
             cols,
             rows,
+            completion,
         )
         .await
         {
@@ -2665,6 +2709,7 @@ async fn stream_exec_over_relay(
     no_login_shell: bool,
     cols: u32,
     rows: u32,
+    completion: Option<super::mutation_replay::Completion>,
 ) -> Result<(), Status> {
     let command_preview: String = command
         .chars()
@@ -2694,16 +2739,8 @@ async fn stream_exec_over_relay(
         tx.clone(),
     );
 
-    let exec_result = if timeout_seconds == 0 {
-        exec.await
-    } else if let Ok(r) = tokio::time::timeout(
-        std::time::Duration::from_secs(u64::from(timeout_seconds)),
-        exec,
-    )
-    .await
-    {
-        r
-    } else {
+    let exec_result = wait_for_exec_terminal(exec, timeout_seconds, completion).await;
+    if matches!(exec_result, Ok(None)) {
         let _ = tx
             .send(Ok(ExecSandboxEvent {
                 payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
@@ -2713,10 +2750,11 @@ async fn stream_exec_over_relay(
             .await;
         let _ = proxy_task.await;
         return Ok(());
-    };
+    }
 
     let exit_code = match exec_result {
-        Ok(code) => code,
+        Ok(Some(code)) => code,
+        Ok(None) => unreachable!("timeout returned above"),
         Err(status) => {
             let _ = proxy_task.await;
             return Err(status);
@@ -2749,6 +2787,7 @@ async fn stream_interactive_exec_over_relay(
     timeout_seconds: u32,
     cols: u32,
     rows: u32,
+    completion: Option<super::mutation_replay::Completion>,
 ) -> Result<(), Status> {
     let command_preview: String = command
         .chars()
@@ -2778,16 +2817,8 @@ async fn stream_interactive_exec_over_relay(
         tx.clone(),
     );
 
-    let exec_result = if timeout_seconds == 0 {
-        exec.await
-    } else if let Ok(r) = tokio::time::timeout(
-        std::time::Duration::from_secs(u64::from(timeout_seconds)),
-        exec,
-    )
-    .await
-    {
-        r
-    } else {
+    let exec_result = wait_for_exec_terminal(exec, timeout_seconds, completion).await;
+    if matches!(exec_result, Ok(None)) {
         let _ = tx
             .send(Ok(ExecSandboxEvent {
                 payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
@@ -2797,10 +2828,11 @@ async fn stream_interactive_exec_over_relay(
             .await;
         let _ = proxy_task.await;
         return Ok(());
-    };
+    }
 
     let exit_code = match exec_result {
-        Ok(code) => code,
+        Ok(Some(code)) => code,
+        Ok(None) => unreachable!("timeout returned above"),
         Err(status) => {
             let _ = proxy_task.await;
             return Err(status);
@@ -2818,6 +2850,34 @@ async fn stream_interactive_exec_over_relay(
         .await;
 
     Ok(())
+}
+
+/// `Ok(Some(code))` requires a real SSH `ExitStatus`, including nonzero codes.
+/// Synthetic gateway timeouts, lost status, and dropped futures leave the claim
+/// unresolved. Finalization precedes terminal delivery to the client.
+pub(super) async fn wait_for_exec_terminal(
+    exec: impl Future<Output = Result<i32, Status>>,
+    timeout_seconds: u32,
+    completion: Option<super::mutation_replay::Completion>,
+) -> Result<Option<i32>, Status> {
+    let result = if timeout_seconds == 0 {
+        exec.await
+    } else {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(u64::from(timeout_seconds)),
+            exec,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => return Ok(None),
+        }
+    };
+    let exit_code = result?;
+    if let Some(completion) = completion {
+        completion.stream_terminal().await?;
+    }
+    Ok(Some(exit_code))
 }
 
 #[allow(clippy::too_many_arguments)]
