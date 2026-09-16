@@ -195,6 +195,14 @@ jobs:
     with:
       conformance-artifact-prefix: openshell-conformance
 
+  conformance:
+    needs: [build-cli, build-gateway, build-sandbox-image, build-supervisor-image]
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    uses: ./.github/workflows/conformance.yml
+
   tag-ghcr-dev:
     name: Tag GHCR Images as Dev
     needs: [build-gateway-image, build-sandbox-image, build-supervisor-image, release-dev]
@@ -419,7 +427,7 @@ jobs:
   # ---------------------------------------------------------------------------
   release-dev:
     name: Release Dev
-    needs: [compute-versions, package-binaries, build-python-wheel, docker-e2e, podman-e2e, vm-e2e, build-deb, build-rpm, build-snap, smoke-linux-dev-artifacts]
+    needs: [compute-versions, package-binaries, build-python-wheel, docker-e2e, podman-e2e, vm-e2e, conformance, build-deb, build-rpm, build-snap, smoke-linux-dev-artifacts]
     runs-on: linux-amd64-cpu8
     timeout-minutes: 10
     permissions:
